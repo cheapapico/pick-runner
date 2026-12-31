@@ -4,8 +4,6 @@ A reusable GitHub Actions workflow that sends a job to one of your org's own Che
 
 Your org's jobs only ever get your org's machines. The fleet trusts this workflow only as `cheapapico/pick-runner/.github/workflows/pick-runner.yml@main`. It refuses a fork, a copy in another repo, and any other branch, tag or commit, so a job that calls one of those goes to its hosted runner.
 
-> The workflow file arrives through a reviewed pull request. Until `.github/workflows/pick-runner.yml` is on `main`, a call to it fails.
-
 ## Before you start
 
 Your org needs the Cheap API Club GitHub App installed and its machines set up on the fleet site. The site's checklist for your org walks you through both.
