@@ -1,0 +1,337 @@
+name: Pick Runner
+
+# Sends a job to an idle machine of its org's, of its OS, when one is free and to its hosted label otherwise. While too few
+# are idle it asks again for up to wait_minutes, since a pool Mac frees up quickly and hosted Apple Silicon costs far
+# more. Any error, PICK_RUNNER=off, or PICK_RUNNER_<OS>=off sends every shard hosted at once. "Re-run failed jobs" keeps this
+# job's first answer. Held shards prefer the size asked for, then any idle machine of the OS, so a job never waits for
+# a busy size and large Macs stay free for jobs that ask. A Linux job that asks for `large` takes only a large slot.
+# An input left unset takes its org's setting, which the site's answer carries: how long to wait, whether to fall back,
+# and the most of its machines one run may hold. With fallback off, the step asks within its wait until every shard is
+# held, so the share holds while it waits, and a shard still unheld at the end waits for the org's own machines rather
+# than go hosted, as a job naming the org's label does.
+# A repo of any org the fleet serves calls it as `uses: cheapapico/pick-runner/.github/workflows/pick-runner.yml@main`
+# from a job with `permissions: id-token: write`; the site trusts it only at `main` of this repo, by the job's
+# `job_workflow_ref` and `job_workflow_sha`. README.md says how to set it up.
+
+on:
+  workflow_call:
+    inputs:
+      site:
+        description: "The fleet's address: `https://hooks.cheapapiclub.com`"
+        required: true
+        type: string
+      fallback:
+        description: Hosted runs-on, as a label or JSON
+        required: true
+        type: string
+      shards:
+        required: false
+        type: number
+        default: 1
+      jobs:
+        description: >-
+          Other jobs that ask after the shards, as a JSON list of names in the order they ask. A job that gets a
+          machine finds its labels under its name in the `jobs` output; one that gets none runs on its own hosted label
+        required: false
+        type: string
+        default: "[]"
+      all_or_none:
+        description: The caller runs on the fleet only when every shard gets a Mac, so hold none unless all fit
+        required: false
+        type: boolean
+        default: false
+      min_fleet:
+        description: The caller runs on the fleet only when this many shards get a Mac, so hold none unless that many fit
+        required: false
+        type: number
+        default: 1
+      want_fleet:
+        description: >-
+          Keep asking, for up to wait_minutes, until this many shards fit, then take whatever fits (at least
+          min_fleet). 0 asks only for min_fleet, and more than the shards and jobs asks for them all
+        required: false
+        type: number
+        default: 0
+      size:
+        description: "The size of machine the job would rather have: `large` for jobs that run much faster on one, else empty for standard. On Linux, `large` is a slot with a heavy job's share of its server's CPUs, and the job runs on no smaller one"
+        required: false
+        type: string
+        default: ""
+      network:
+        description: "`fast` for a network-heavy job that runs much faster on a Mac with a fast network, as one that notarizes and uploads, else empty"
+        required: false
+        type: string
+        default: ""
+      os:
+        description: "The OS of pool machine the job runs on, `macos` or `linux`, else empty for the pool's (macOS)"
+        required: false
+        type: string
+        default: ""
+      pool_share:
+        description: >-
+          Hold at most this share (0 to 1) of the org's machines, rounded down. 0 caps nothing,
+          and -1 (unset) takes the org's setting
+        required: false
+        type: number
+        default: -1
+      wait_minutes:
+        description: >-
+          How long to keep asking while fewer Macs than needed are idle, before going hosted. At most 8. -1 (unset)
+          takes the org's setting, else 3
+        required: false
+        type: number
+        default: -1
+      fall_back:
+        description: >-
+          `false` makes a shard no machine is held for wait for the org's own machines, `true` sends it to the hosted
+          `fallback`, and empty (unset) takes the org's setting, which falls back unless the org turned it off
+        required: false
+        type: string
+        default: ""
+    outputs:
+      runs_on:
+        description: JSON runs-on for shard 1
+        value: ${{ jobs.pick.outputs.runs_on }}
+      matrix:
+        description: "JSON `{include: [{shard, runs_on}]}` across all shards"
+        value: ${{ jobs.pick.outputs.matrix }}
+      fleet:
+        description: How many shards got a machine of the org's. They are shards 1 to this number.
+        value: ${{ jobs.pick.outputs.fleet }}
+      fleet_matrix:
+        description: "JSON `{include: [{shard, runs_on}]}` of only the shards that got a machine of the org's"
+        value: ${{ jobs.pick.outputs.fleet_matrix }}
+      jobs:
+        description: "JSON `{name: runs_on}` of the other jobs that got a machine"
+        value: ${{ jobs.pick.outputs.jobs }}
+
+jobs:
+  pick:
+    name: Pick Runner
+    # The job waits on this one, and GitHub's runner starts it in seconds
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    outputs:
+      runs_on: ${{ steps.pick.outputs.runs_on }}
+      matrix: ${{ steps.pick.outputs.matrix }}
+      fleet: ${{ steps.pick.outputs.fleet }}
+      fleet_matrix: ${{ steps.pick.outputs.fleet_matrix }}
+      jobs: ${{ steps.pick.outputs.jobs }}
+    steps:
+      - id: pick
+        env:
+          FALLBACK: ${{ inputs.fallback }}
+          SHARDS: ${{ inputs.shards }}
+          JOBS: ${{ inputs.jobs }}
+          ALL: ${{ inputs.all_or_none && 1 || 0 }}
+          MIN: ${{ inputs.min_fleet }}
+          WANT: ${{ inputs.want_fleet }}
+          SHARE: ${{ inputs.pool_share }}
+          WAIT: ${{ inputs.wait_minutes }}
+          FALL_BACK: ${{ inputs.fall_back }}
+          SIZE: ${{ inputs.size || 'standard' }}
+          NETWORK: ${{ inputs.network }}
+          OS: ${{ inputs.os }}
+          SITE: ${{ inputs.site }}
+          PICK_RUNNER: ${{ vars.PICK_RUNNER }}
+          # The off switch of the job's own OS, as PICK_RUNNER_LINUX
+          PICK_RUNNER_OS: ${{ inputs.os && vars[format('PICK_RUNNER_{0}', inputs.os)] || '' }}
+        run: |
+          idle=0
+          answer='{}'
+          # An answer counts only when it is one the site gives: at most 64 KiB, one JSON document, a whole number of
+          # machines held, and at most 64 held shards' labels, each a runner's: at most 16 labels, starting with
+          # self-hosted, each wholly of a runner label's characters. Any other is no answer, as a failed ask is, so a
+          # shard never runs on a label no runner has, and the step always ends by its last ask. What an answer holds is
+          # read from stdin, never put in a command's arguments, so no size of it can stop the step
+          valid='def a_label: type == "string" and test("\\A[A-Za-z0-9._-]{1,100}\\z");
+            def a_runner: type == "array" and length > 0 and length <= 16 and all(.[]; a_label) and .[0] == "self-hosted";
+            select(type == "object" and (.idle | type) == "number" and .idle >= 0 and .idle == (.idle | floor)
+              and .idle <= 1000 and ((if .runs_on == null then [] else .runs_on end)
+                | type == "array" and length <= 64 and all(.[]; a_runner)))'
+          # The site holds for the shards first, then for the other jobs
+          named=$(jq length <<< "${JOBS:-[]}")
+          asking=$(( ${SHARDS%.*} + named ))
+          share=""
+          net=""
+          if [[ "${NETWORK}" == fast ]]; then net="&net=fast"; fi
+          os=""
+          if [[ -n "${OS}" ]]; then os="&os=${OS}"; fi
+          # An unset share leaves it to the org's setting; 0 asks for no limit
+          if [[ "${SHARE}" != -1 ]]; then share="&share=${SHARE}"; fi
+          # The eng site holds Macs only when at least this many fit, so an ask that falls short holds none
+          need=$(( ALL == 1 ? asking : (${MIN%.*} > asking ? asking : ${MIN%.*}) ))
+          # With want_fleet, each ask before the deadline holds Macs only when that many fit, and the last ask takes
+          # whatever fits, so a run gets more fleet Macs rather than the first one free and hosted Macs for the rest
+          want=$(( ${WANT%.*} > asking ? asking : ${WANT%.*} ))
+          (( want > need )) || want=$need
+          # With fallback off, the step keeps asking within its wait until every shard and job is held, so the share
+          # holds while it waits; only what is still unplaced at the end queues on the org's labels
+          if [[ "${FALL_BACK}" == false ]]; then want=${asking}; fi
+          # A wait in minutes as seconds, at most 8 minutes; read from stdin, as the org's comes from the site's answer
+          seconds_of() { jq '[[., 8] | min, 0] | max * 60 | floor' <<< "$1"; }
+          # An unset wait asks for 3 minutes until the site's first answer says the org's own
+          started=${SECONDS}
+          deadline=$(( started + $(seconds_of "$( [[ "${WAIT}" == -1 ]] && echo 3 || echo "${WAIT}" )") ))
+          # The org's settings, each learned on its own from the first answer that gives it, and replaced only by a later
+          # answer that gives it again: a wait in minutes, whether it falls back, and its own labels, a runner's. An answer
+          # that leaves one out, gives it as anything else, or fails leaves it as it was
+          org_wait=""
+          org_fallback=""
+          org_labels=""
+          setting() { jq -c ".org_settings | objects | $1" <<< "${answer}" 2>/dev/null || true; }
+          # Machines held as asked by an ask before the step went on asking, kept rather than abandoned while the site still
+          # holds them for it: later asks ask only for the shards and jobs after them, as the rest of the same pick
+          kept='[]'
+          rest=${asking}
+          rest_named=${named}
+          need_all=${need}
+          want_all=${want}
+          # When the first of them was held: the site holds an unused slot for 90 s from the ask that held it, and an ask for
+          # the rest doesn't renew it, so they count as held only while there's time for their jobs to start
+          kept_at=0
+          drop() {
+            echo "The machines kept for ${asking} shards and jobs are near the end of the site's 90 s hold, so asking for them all again"
+            kept='[]'
+            rest=${asking}
+            rest_named=${named}
+            need=${need_all}
+            want=${want_all}
+          }
+          keep() {
+            if [[ "${kept}" == '[]' ]]; then kept_at=${asked_at}; fi
+            # Only the shards it has labels for, so each later hold lands on the shard after
+            got=$(printf '%s\n' "${idle}" "${answer}" | jq -n 'input as $n | input | (.runs_on // [])[:$n] | length')
+            kept=$(printf '%s\n' "${kept}" "${answer}" "${got}" |
+              jq -nc 'input as $kept | input as $answer | input as $n | $kept + ($answer | (.runs_on // [])[:$n])')
+            rest=$(( rest - got ))
+            rest_named=$(( named - (asking - rest > ${SHARDS%.*} ? asking - rest - ${SHARDS%.*} : 0) ))
+            need=$(( need > got ? need - got : 1 ))
+            want=$(( want > got ? want - got : 1 ))
+            answer='{}'
+            idle=0
+          }
+          asks=0
+          while [[ "${PICK_RUNNER}" != off && "${PICK_RUNNER_OS}" != off && -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; do
+            # Kept machines the site may hand out again before this ask's answer is used are dropped and asked for again: past
+            # 75 s by the time its answer comes, its two requests taking up to 5 s each
+            if [[ "${kept}" != '[]' ]] && (( SECONDS - kept_at + 10 >= 75 )); then drop; fi
+            asks=$(( asks + 1 ))
+            asked_at=${SECONDS}
+            last=$(( SECONDS + 15 > deadline ? 1 : 0 ))
+            min=$(( last == 1 ? need : want ))
+            sent_min=${min}
+            # The site shows each shard waiting with the seconds left before it goes hosted, and hands back the rest after the last ask
+            told="&wait=$(( deadline > SECONDS ? deadline - SECONDS : 0 ))&jobs=${rest_named}&last=${last}"
+            # The rest of the pick after what it kept: how many it kept, of how many shards and in all
+            if (( rest < asking )); then told="${told}&offset=$(( asking - rest )),${SHARDS%.*},${asking}"; fi
+            answer=''
+            if jwt=$(curl -sf --max-time 5 -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${SITE}/fleet" | jq -r .value) &&
+              answer=$(set -o pipefail; curl -sf --max-time 5 --max-filesize 65536 -H "Authorization: Bearer ${jwt}" \
+                "${SITE}/fleet/runners/idle?shards=${rest}&all=${ALL}&min=${min}${share}&size=${SIZE}${net}${os}${told}" |
+                head -c 65537) &&
+              (( $(printf %s "${answer}" | wc -c) <= 65536 )) &&
+              one=$(jq -ces 'if length == 1 then .[0] else error end' <<< "${answer}" 2>/dev/null) &&
+              idle=$(jq -er "${valid} | .idle | floor" <<< "${one}" 2>/dev/null); then
+              answer=${one}
+              # Each setting the answer gives as the site does, read so that no answer the site or a proxy gives can end the step
+              given_fallback=$(setting '.fallback | booleans')
+              if [[ -n "${given_fallback}" ]]; then org_fallback=${given_fallback}; fi
+              given_labels=$(jq -c '.org_settings | objects | .runs_on | select(type == "array" and length > 0 and length <= 16
+                and all(.[]; type == "string" and test("\\A[A-Za-z0-9._-]{1,100}\\z")) and .[0] == "self-hosted")' \
+                <<< "${answer}" 2>/dev/null || true)
+              if [[ -n "${given_labels}" ]]; then org_labels=${given_labels}; fi
+              # An org that doesn't fall back has the step go on asking for them all
+              if [[ -z "${FALL_BACK}" && "${org_fallback}" == false ]]; then
+                want=${rest}
+              # One that falls back again has it want what the caller does, less what it keeps, so it stops once that's held
+              elif [[ -z "${FALL_BACK}" && "${org_fallback}" == true ]]; then
+                want=$(( want_all > asking - rest ? want_all - (asking - rest) : 0 ))
+              fi
+              # The org's wait, from each answer that gives it, where the workflow names none
+              given_wait=$(setting '.wait_minutes | numbers')
+              if [[ "${WAIT}" == -1 && -n "${given_wait}" && "${given_wait}" != "${org_wait}" ]]; then
+                org_wait=${given_wait}
+                if [[ -n "${org_wait}" ]]; then
+                  deadline=$(( started + $(seconds_of "${org_wait}") ))
+                  # Whether this ask is the last is decided again by the org's wait: one that's up makes the last ask now,
+                  # not after a sleep, and one longer than the provisional wait keeps asking
+                  was_last=${last}
+                  last=$(( SECONDS + 15 > deadline ? 1 : 0 ))
+                  if (( idle < min && was_last == 0 && last == 1 )); then
+                    if (( idle > 0 && idle >= sent_min )); then keep; fi
+                    continue
+                  fi
+                fi
+              fi
+              # What this ask's answer said of the org may want more held, or end the asking sooner
+              min=$(( last == 1 ? need : want ))
+              if (( idle >= min || last == 1 )); then break; fi
+              echo "Ask ${asks}: ${idle} of ${want} wanted Macs idle; asking again in 15 s, up to $(( deadline - SECONDS )) s more"
+              # What this ask held as asked is kept while the step asks on for more, as when the org's wait or its fallback
+              # being off raises what it wants
+              if (( idle > 0 && idle >= sent_min )); then keep; fi
+            else
+              idle=0
+              # A failed ask holds nothing, so it is asked again while time is left; what it printed routes no shard
+              failed=${answer}
+              answer='{}'
+              if (( last == 1 )); then echo "Ask ${asks} failed${failed:+: ${failed}}, so going hosted"; break; fi
+              echo "Ask ${asks} failed${failed:+: ${failed}}; asking again in 15 s, up to $(( deadline - SECONDS )) s more"
+            fi
+            sleep 15
+          done
+          # Kept machines whose hold is past 75 s now, as the last ask took long, count as held no more, so no job is sent to
+          # one the site may hand out again; their shards go where an unheld one goes, and the rest keep their places
+          if [[ "${kept}" != '[]' ]] && (( SECONDS - kept_at >= 75 )); then
+            echo "The machines kept for ${asking} shards and jobs are past 75 s of the site's 90 s hold, so not counting them"
+            kept=$(jq -c 'map(null)' <<< "${kept}")
+          fi
+          pool=$(jq -r '.pool // empty' <<< "${answer}" 2>/dev/null || true)
+          cap=$(jq -r --argjson s "${SHARE}" 'if $s < 0 then "the org'"'"'s" else (.pool // empty | numbers) * $s | floor end' <<< "${answer}" 2>/dev/null || true)
+          cap=${cap:-none}
+          # Each held shard's labels, as the eng site answers them, after those earlier asks held and the step kept; an
+          # answer without them sends every shard hosted
+          held=$(printf '%s\n' "${kept}" "${answer}" |
+            jq -nc 'input as $kept | input as $answer
+              | $kept + [$answer | .runs_on // [] | .[] | select(type == "array" and length > 0 and all(.[]; type == "string"))]' 2>/dev/null ||
+            echo "${kept}")
+          # A shard no machine is held for goes hosted, or waits for the org's own machines where it may not fall back
+          fall=${FALL_BACK:-$([[ "${org_fallback}" == false ]] && echo false || echo true)}
+          # The org's labels, a runner's, as a held shard's are
+          direct=${org_labels}
+          # A Linux job that asks for a large slot runs on no smaller one, so it waits for a large one
+          if [[ -n "${direct}" && "${OS}" == linux && "${SIZE}" == large ]]; then
+            # The large slots' label, from the org's own: its pool label, the one whose -linux form it has, with -large; never
+            # self-hosted, which every runner has, though an org may name a label self-hosted-linux
+            direct=$(jq -c '. as $d | (first($d[] | select(. as $l | $l != "self-hosted" and any($d[]; . == $l + "-linux"))) // null) as $pool
+              | if $pool then $d + ([$pool + "-large"] - $d) else $d end | select(length <= 16)' <<< "${direct}" 2>/dev/null || true)
+          fi
+          waits=null
+          if [[ "${fall}" == false ]]; then
+            if [[ -n "${direct}" ]]; then waits=${direct}
+            else echo "Fallback is off, but the site never said the org's labels, so going hosted"; fi
+          fi
+          # What came from the site goes to jq on stdin, never in its arguments
+          matrix=$(printf '%s\n' "${held:-[]}" "${waits}" | jq -nc --arg fb "${FALLBACK}" --argjson n "${SHARDS%.*}" \
+            'input as $h | input as $w | (if $w then $w else (try ($fb | fromjson) catch $fb) end) as $hosted
+             | {include: [range(1; $n + 1) | {shard: ., runs_on: ($h[. - 1] // $hosted)}]}')
+          echo "matrix=${matrix}" >> "${GITHUB_OUTPUT}"
+          echo "runs_on=$(jq -c '.include[0].runs_on' <<< "${matrix}")" >> "${GITHUB_OUTPUT}"
+          # The fleet's shards are those by where their labels came from: held by the site, or waiting on the org's own
+          # with fallback off; never by a label's name
+          fleet_matrix=$(printf '%s\n' "${held:-[]}" "${matrix}" |
+            jq -nc --argjson waiting "$([[ "${waits}" != null ]] && echo true || echo false)" \
+              'input as $h | input | {include: [.include[] | select($h[.shard - 1] != null or $waiting)]}')
+          echo "fleet_matrix=${fleet_matrix}" >> "${GITHUB_OUTPUT}"
+          echo "fleet=$(jq '.include | length' <<< "${fleet_matrix}")" >> "${GITHUB_OUTPUT}"
+          # A named job no machine is held for runs on its own hosted label, or waits on the org's where it may not fall back
+          jobs=$(printf '%s\n' "${held:-[]}" "${waits}" | jq -nc --argjson names "${JOBS:-[]}" --argjson n "${SHARDS%.*}" \
+            'input as $h | input as $w
+             | [$names | to_entries[] | if $h[$n + .key] != null then {key: .value, value: $h[$n + .key]} elif $w then {key: .value, value: $w} else empty end]
+             | from_entries')
+          echo "jobs=${jobs}" >> "${GITHUB_OUTPUT}"
+          echo "$(jq '[.[] | select(. != null)] | length' <<< "${held:-[]}") of ${asking} shards and jobs go to the org's${OS:+ ${OS}}, ${SIZE}${net:+ fast-net} machines first, after ${asks} asks in ${SECONDS} s (pool ${pool:-unknown}, share ${SHARE}, cap ${cap}, fallback ${fall}): ${matrix} ${jobs}"
